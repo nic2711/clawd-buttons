@@ -26,6 +26,21 @@ use File::Spec;
 my $cmd = shift(@ARGV) // '';
 my $tmp = File::Spec->tmpdir();
 
+# ---------- Log ----------
+# Small log for troubleshooting: ~/.claude/clawd.log (trimmed at 200 KB)
+
+my $log_file = ($ENV{HOME} // $tmp) . '/.claude/clawd.log';
+
+sub logmsg {
+  my ($msg) = @_;
+  if (-s $log_file && -s _ > 200_000) { rename $log_file, "$log_file.old" }
+  open(my $l, '>>', $log_file) or return;
+  my @t = localtime;
+  printf $l "%04d-%02d-%02d %02d:%02d:%02d [%d] %s %s\n",
+    $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0], $$, $cmd, $msg;
+  close $l;
+}
+
 # ---------- Find the port ----------
 #
 # Clawd identifies itself differently depending on the chip:
@@ -59,7 +74,7 @@ sub candidates {
 }
 
 sub open_raw {
-  my ($port) = @_;
+  my ($port, $flush) = @_;
   sysopen(my $fh, $port, O_RDWR | O_NOCTTY | O_NONBLOCK) or return undef;
   my $fd = fileno($fh);
   my $t = POSIX::Termios->new;
@@ -72,7 +87,10 @@ sub open_raw {
     $t->setcc(VTIME, 0);
     $t->setattr($fd, TCSANOW);
   }
-  eval { POSIX::tcflush($fd, TCIFLUSH) };   # discard stale input
+  # Discard stale input, but only in the waiting hook: on macOS/Linux all
+  # processes share the input buffer, so a flush from a busy/idle call could
+  # swallow a button press meant for the waiting hook.
+  eval { POSIX::tcflush($fd, TCIFLUSH) } if $flush;
   return $fh;
 }
 
@@ -91,12 +109,13 @@ sub is_clawd {
 }
 
 sub open_port {
+  my ($flush) = @_;
   my @ports = grep { -e $_ } candidates();
   if (@ports == 1) {
-    return open_raw($ports[0]);
+    return open_raw($ports[0], $flush);
   }
   for my $p (@ports) {             # several candidates: ask each one
-    my $fh = open_raw($p) or next;
+    my $fh = open_raw($p, 1) or next;
     if (is_clawd($fh)) {
       if ($^O eq 'msys' || $^O eq 'cygwin') {
         if (open my $c, '>', "$tmp/clawd-port") { print $c "$p\n"; close $c }
@@ -134,18 +153,48 @@ my $req = eval { $json->decode($input) } || {};
 # Questions from Claude are not permissions -> normal dialog
 exit 0 if ($req->{tool_name} // '') eq 'AskUserQuestion';
 
-# Only one request at a time goes to Clawd (multiple sessions)
-open(my $lock, '>', "$tmp/clawd.lock") or exit 0;
-flock($lock, LOCK_EX | LOCK_NB) or exit 0;
+logmsg("start tool=" . ($req->{tool_name} // '?'));
 
-my $fh = open_port() or exit 0;
+# ---------- Only one request at a time: the newest one wins ----------
+# A new request takes Clawd over. An older hook that is still waiting
+# (e.g. because its request was answered in a way we could not detect)
+# sees that it is no longer the owner and exits without an answer.
+# This way a button press always goes to the request that is currently open.
+
+my $owner_file = "$tmp/clawd.owner";
+sub write_owner {
+  my $tmpf = "$owner_file.$$";
+  open(my $o, '>', $tmpf) or return;
+  print $o "$$\n";
+  close $o;
+  rename $tmpf, $owner_file;   # atomic replace
+}
+sub still_owner {
+  open(my $o, '<', $owner_file) or return 1;
+  chomp(my $pid = <$o> // '');
+  close $o;
+  return $pid eq $$;
+}
+
+write_owner();
+open(my $lock, '>', "$tmp/clawd.lock") or exit 0;
+my $locked = 0;
+for (1 .. 30) {                    # the old hook needs up to 0.5 s to notice
+  if (flock($lock, LOCK_EX | LOCK_NB)) { $locked = 1; last }
+  select(undef, undef, undef, 0.1);
+}
+unless ($locked) { logmsg('lock busy, giving up'); exit 0 }
+
+my $fh = open_port(1);
+unless ($fh) { logmsg('Clawd not found'); exit 0 }
+logmsg('waiting for button');
 my $timeout = $ENV{CLAWD_TIMEOUT} || 590;   # just below the 600 s hook limit
 send_line($fh, "wait $timeout");
 
 # Denying with Esc in the terminal makes Claude Code kill this hook.
 # Tell Clawd first, so the LED stops blinking.
 for my $sig (qw(TERM INT HUP PIPE)) {
-  $SIG{$sig} = sub { send_line($fh, 'release'); exit 0 };
+  $SIG{$sig} = sub { logmsg("killed ($sig)"); send_line($fh, 'release') if still_owner(); exit 0 };
 }
 
 # ---------- Detect an answer given in the terminal ----------
@@ -158,6 +207,8 @@ my $canon = JSON::PP->new->canonical;
 my $want = eval { $canon->encode([$req->{tool_name} // '', $req->{tool_input} // {}]) } // '';
 my ($tr_path, $tr_pos, $tr_rest, $tool_id) = ($req->{transcript_path}, 0, '', undef);
 my %has_result;
+my $first_scan = 1;
+my $new_result = 0;   # a tool_result that appeared after this hook started
 
 sub answered_elsewhere {
   return 0 unless $tr_path && open(my $t, '<:raw', $tr_path);
@@ -180,23 +231,31 @@ sub answered_elsewhere {
         $tool_id = $c->{id};   # the last matching call is ours
       } elsif (($c->{type} // '') eq 'tool_result' && $c->{tool_use_id}) {
         $has_result{ $c->{tool_use_id} } = 1;
+        $new_result = 1 unless $first_scan;
       }
     }
   }
-  return $tool_id && $has_result{$tool_id} ? 1 : 0;
+  $first_scan = 0;
+  return 1 if $tool_id && $has_result{$tool_id};
+  # Fallback if our tool call could not be identified in the transcript:
+  # any new tool result means the dialog has been answered.
+  return 1 if !$tool_id && $new_result;
+  return 0;
 }
 
 my ($answer, $buf) = (undef, '');
 my $deadline = time + $timeout;
+my $why = 'timeout';
 while (!$answer && time < $deadline) {
-  last if answered_elsewhere();
+  unless (still_owner()) { logmsg('superseded by a newer request'); exit 0 }
+  if (answered_elsewhere()) { $why = 'answered in terminal'; last }
   my $rin = '';
   vec($rin, fileno($fh), 1) = 1;
   my $n = select(my $rout = $rin, undef, undef, 0.5);
   if ($n < 0) { select(undef, undef, undef, 0.5); next }   # e.g. interrupted by a signal
   next unless $n;
   my $got = sysread($fh, my $chunk, 256);
-  last if defined $got && $got == 0;   # device unplugged
+  if (defined $got && $got == 0) { $why = 'device unplugged'; last }
   next unless $got;
   $buf .= $chunk;
   while ($buf =~ s/^([^\n]*)\n//) {
@@ -206,6 +265,7 @@ while (!$answer && time < $deadline) {
 }
 
 unless ($answer) {
+  logmsg($why . ($tool_id ? '' : ' (tool call not found in transcript)'));
   send_line($fh, 'release');   # LED off, buttons back to fallback mode
   exit 0;                      # no output -> normal dialog
 }
@@ -235,6 +295,7 @@ if ($answer eq 'deny') {
   send_line($fh, 'busy!');
 }
 
+logmsg("answer=$answer");
 print $json->encode({
   hookSpecificOutput => { hookEventName => 'PermissionRequest', decision => $decision },
 }), "\n";
