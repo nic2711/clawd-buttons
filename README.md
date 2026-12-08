@@ -34,10 +34,12 @@ Claude Code ◀──── allow/deny ───── clawd.pl ◀─"allow"─
 
 ## 1. Flash the firmware
 
-See [FLASHEN.md](FLASHEN.md) (German). In short: open this folder in VS Code with PlatformIO
+See [FLASHING.md](FLASHING.md). In short: open this folder in VS Code with PlatformIO
 and click "Upload". The default is the ESP32-C3 SuperMini; for the S3 select the `clawd-s3` environment.
 
 ## 2. Set up the hook
+
+Step-by-step guide for end users on macOS: [MAC-SETUP.md](MAC-SETUP.md).
 
 macOS and Linux in a terminal, Windows in **Git Bash**:
 

@@ -11,7 +11,7 @@ use File::Path qw(make_path);
 use POSIX qw(strftime);
 
 my $uninstall = grep { $_ eq '--uninstall' } @ARGV;
-my $home = $ENV{HOME} or die "HOME ist nicht gesetzt\n";
+my $home = $ENV{HOME} or die "HOME is not set\n";
 my $dir = "$home/.claude";
 my $settings_file = "$dir/settings.json";
 my $script = "$dir/clawd.pl";
@@ -22,13 +22,13 @@ make_path($dir);
 my $json = JSON::PP->new->pretty->canonical;
 my $settings = {};
 if (-e $settings_file) {
-  open my $in, '<:raw', $settings_file or die "Kann $settings_file nicht lesen: $!\n";
+  open my $in, '<:raw', $settings_file or die "Cannot read $settings_file: $!\n";
   my $text = do { local $/; <$in> };
   close $in;
   $settings = eval { JSON::PP->new->relaxed->decode($text) }
-    or die "$settings_file ist kein gültiges JSON, bitte von Hand prüfen.\n";
+    or die "$settings_file is not valid JSON, please check it by hand.\n";
   my $backup = "$settings_file.bak." . strftime('%Y%m%d%H%M%S', localtime);
-  copy($settings_file, $backup) or die "Backup fehlgeschlagen: $!\n";
+  copy($settings_file, $backup) or die "Backup failed: $!\n";
   print "✓ Backup: $backup\n";
 }
 
@@ -49,9 +49,9 @@ if ($uninstall) {
   delete $settings->{hooks} unless %$hooks;
   unlink $script;
 } else {
-  copy("$here/clawd.pl", $script) or die "Kann $script nicht schreiben: $!\n";
+  copy("$here/clawd.pl", $script) or die "Cannot write $script: $!\n";
   chmod 0755, $script;
-  print "✓ $script installiert\n";
+  print "✓ Installed $script\n";
 
   my $run = sub { { type => 'command', command => qq{perl "\$HOME/.claude/clawd.pl" $_[0]} } };
   my %add = (
@@ -64,10 +64,10 @@ if ($uninstall) {
   push @{ $hooks->{$_} }, @{ $add{$_} } for sort keys %add;
 }
 
-open my $out, '>:raw', $settings_file or die "Kann $settings_file nicht schreiben: $!\n";
+open my $out, '>:raw', $settings_file or die "Cannot write $settings_file: $!\n";
 print $out $json->encode($settings);
 close $out;
 
 print $uninstall
-  ? "✓ Clawd-Hooks entfernt\n"
-  : "✓ Hooks in $settings_file eingetragen\n  Claude Code neu starten, damit die Hooks aktiv werden.\n";
+  ? "✓ Clawd hooks removed\n"
+  : "✓ Hooks registered in $settings_file\n  Restart Claude Code to activate them.\n";

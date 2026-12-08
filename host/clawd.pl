@@ -280,7 +280,7 @@ unless ($answer) {
 my $decision;
 if ($answer eq 'deny') {
   # Like Esc in the dialog: deny and stop Claude
-  $decision = { behavior => 'deny', message => 'Abgelehnt über Clawd', interrupt => JSON::PP::true() };
+  $decision = { behavior => 'deny', message => 'Denied via Clawd', interrupt => JSON::PP::true() };
   send_line($fh, 'idle!');
 } else {
   $decision = { behavior => 'allow' };
