@@ -28,12 +28,13 @@
 //   blinks   Claude is waiting for a permission -> press a button
 //
 // Serial protocol (lines ending in \n):
-//   Host -> Clawd:   "wait <s>"  request pending, LED blinks, buttons answer the hook
+//   Host -> Clawd:   "wait <s> <id>"  request <id> pending, LED blinks, buttons answer the hook
 //                    "release"   request ended without an answer
 //                    "busy" / "idle"    LED on / off (ignored while a request is pending)
 //                    "busy!" / "idle!"  LED on / off, ends a pending request
 //                    "ping"      Clawd replies "clawd <uptime in ms>"
-//   Clawd -> Host:   "allow" / "deny" / "always"
+//   Clawd -> Host:   "allow <id>" / "deny <id>" / "always <id>"
+//                    The id lets the hook ignore late answers meant for an older request.
 
 #include <Arduino.h>
 
@@ -83,6 +84,7 @@ const uint32_t BLINK_MS    = 200;
 enum State { ST_IDLE, ST_BUSY, ST_WAITING };
 State state = ST_IDLE;
 uint32_t waitUntil = 0;   // safety net in case the hook dies
+String waitId;            // id of the pending request, echoed back with the answer
 bool hostSeen = false;    // buttons only drive the LED once the host has sent something
 
 struct Button {
@@ -133,9 +135,9 @@ void updateLed() {
 void onPress(uint8_t index) {
   if (state == ST_WAITING) {
     // Answer to the waiting hook
-    LINK.print(ANSWERS[index]);
-    LINK.print('\n');
-    LINK.flush();
+    // No flush() here: on the ESP32-C3 (HWCDC) flush() can discard data that
+    // is still queued, and the interrupt sends the queue on its own anyway.
+    LINK.print(String(ANSWERS[index]) + " " + waitId + "\n");
     state = (index == 1) ? ST_IDLE : ST_BUSY;
     return;
   }
@@ -169,7 +171,11 @@ void readButtons() {
 
 void handleCommand(const String &cmd) {
   if (cmd.startsWith("wait")) {
-    long secs = cmd.length() > 5 ? cmd.substring(5).toInt() : 60;
+    // "wait <seconds> <id>"
+    int sp1 = cmd.indexOf(' ');
+    int sp2 = sp1 < 0 ? -1 : cmd.indexOf(' ', sp1 + 1);
+    long secs = sp1 < 0 ? 60 : cmd.substring(sp1 + 1, sp2 < 0 ? cmd.length() : sp2).toInt();
+    waitId = sp2 < 0 ? "" : cmd.substring(sp2 + 1);
     if (secs <= 0) secs = 60;
     state = ST_WAITING;
     waitUntil = millis() + (uint32_t)secs * 1000 + 5000;
@@ -200,7 +206,7 @@ void readSerial() {
       line.trim();
       if (line.length()) handleCommand(line);
       line = "";
-    } else if (line.length() < 32) {
+    } else if (line.length() < 48) {
       line += c;
     }
   }
@@ -222,7 +228,8 @@ void setup() {
   USB.begin();
 #else
   Serial.begin(115200);
-  Serial.setTxTimeoutMs(0);   // don't block when nobody is listening
+  // Keep the default TX timeout (100 ms). A timeout of 0 makes HWCDC::flush()
+  // and write() treat the host as disconnected and drop queued data.
 #endif
 }
 

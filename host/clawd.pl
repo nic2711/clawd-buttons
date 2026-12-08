@@ -189,7 +189,9 @@ my $fh = open_port(1);
 unless ($fh) { logmsg('Clawd not found'); exit 0 }
 logmsg('waiting for button');
 my $timeout = $ENV{CLAWD_TIMEOUT} || 590;   # just below the 600 s hook limit
-send_line($fh, "wait $timeout");
+# The request id ($$) comes back with the answer, so a late answer that was
+# meant for an older request can never approve this one.
+send_line($fh, "wait $timeout $$");
 
 # Denying with Esc in the terminal makes Claude Code kill this hook.
 # Tell Clawd first, so the LED stops blinking.
@@ -259,8 +261,11 @@ while (!$answer && time < $deadline) {
   next unless $got;
   $buf .= $chunk;
   while ($buf =~ s/^([^\n]*)\n//) {
-    my $line = $1 =~ s/\s+//gr;
-    if ($line =~ /^(allow|deny|always)$/) { $answer = $line; last }
+    my $line = $1;
+    if ($line =~ /^\s*(allow|deny|always)\s+(\S+)\s*$/) {
+      if ($2 eq $$) { $answer = $1; last }
+      logmsg("ignored late answer '$1' for request $2");
+    }
   }
 }
 
