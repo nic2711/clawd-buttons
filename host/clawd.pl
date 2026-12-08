@@ -208,9 +208,8 @@ for my $sig (qw(TERM INT HUP PIPE)) {
 my $canon = JSON::PP->new->canonical;
 my $want = eval { $canon->encode([$req->{tool_name} // '', $req->{tool_input} // {}]) } // '';
 my ($tr_path, $tr_pos, $tr_rest, $tool_id) = ($req->{transcript_path}, 0, '', undef);
-my %has_result;
+my (@matches, %has_result, %done_before);
 my $first_scan = 1;
-my $new_result = 0;   # a tool_result that appeared after this hook started
 
 sub answered_elsewhere {
   return 0 unless $tr_path && open(my $t, '<:raw', $tr_path);
@@ -230,19 +229,22 @@ sub answered_elsewhere {
       next unless ref $c eq 'HASH';
       if (($c->{type} // '') eq 'tool_use'
           && (eval { $canon->encode([$c->{name} // '', $c->{input} // {}]) } // '') eq $want) {
-        $tool_id = $c->{id};   # the last matching call is ours
+        push @matches, $c->{id};
       } elsif (($c->{type} // '') eq 'tool_result' && $c->{tool_use_id}) {
         $has_result{ $c->{tool_use_id} } = 1;
-        $new_result = 1 unless $first_scan;
       }
     }
   }
-  $first_scan = 0;
-  return 1 if $tool_id && $has_result{$tool_id};
-  # Fallback if our tool call could not be identified in the transcript:
-  # any new tool result means the dialog has been answered.
-  return 1 if !$tool_id && $new_result;
-  return 0;
+  if ($first_scan) {
+    # Calls with the same tool and input that were already settled when this
+    # hook started are earlier runs of the same command, never ours.
+    $done_before{$_} = 1 for grep { $has_result{$_} } @matches;
+    $first_scan = 0;
+  }
+  # Ours is the newest matching call that was still open when we started,
+  # or that only showed up in the transcript afterwards.
+  ($tool_id) = grep { !$done_before{$_} } reverse @matches;
+  return $tool_id && $has_result{$tool_id} ? 1 : 0;
 }
 
 my ($answer, $buf) = (undef, '');
